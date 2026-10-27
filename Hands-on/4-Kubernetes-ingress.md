@@ -28,7 +28,15 @@
 
 Refer [Nginx ingress controller page](https://github.com/kubernetes/ingress-nginx/blob/main/docs/deploy/index.md) and refer Bare metal section:
 
-`kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.3.1/deploy/static/provider/baremetal/deploy.yaml`
+`kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.12.1/deploy/static/provider/baremetal/deploy.yaml`
+
+> **Note:** pick an ingress-nginx release that supports your Kubernetes minor version - see the
+> [supported versions table](https://github.com/kubernetes/ingress-nginx#supported-versions-table).
+> Old releases such as `controller-v1.3.1` use API versions that no longer exist on current clusters.
+
+Wait for the controller to become ready:
+
+`kubectl wait --namespace ingress-nginx --for=condition=ready pod --selector=app.kubernetes.io/component=controller --timeout=180s`
 
 ![image](https://user-images.githubusercontent.com/37858762/236332123-b61ea671-2249-4621-9203-773ab37fbed7.png)
 

@@ -28,7 +28,34 @@ _**Note: Install container runtime Containerd on both master and slave following
 
 [**Docker official installation page for ubuntu**](https://docs.docker.com/engine/install/ubuntu/)
 
-_**This will install docker and containerd both. Kubernetes is going to use containerd for cluster, as docker is not supported from 1.23 version onwards.**_
+_**This will install docker and containerd both. Kubernetes uses containerd as the container
+runtime (dockershim was removed in Kubernetes 1.24).**_
+
+### Step 0: Prepare the OS on both master and slave (Ubuntu 26.04 LTS)
+
+```
+# Disable swap - kubelet refuses to start while swap is enabled
+sudo swapoff -a
+sudo sed -i '/[[:space:]]swap[[:space:]]/ s/^/#/' /etc/fstab
+# Ubuntu 26.04 may also create a swap file via systemd-zram / swap.target
+sudo systemctl mask swap.target
+
+# Load the kernel modules required by the container runtime and kube-proxy
+cat <<EOF | sudo tee /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+sudo modprobe overlay
+sudo modprobe br_netfilter
+
+# Required sysctl settings
+cat <<EOF | sudo tee /etc/sysctl.d/99-kubernetes-cri.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sudo sysctl --system
+```
 
 ### Step 1: Create containerd configuration on both master and slave.
 
@@ -36,40 +63,61 @@ _**This will install docker and containerd both. Kubernetes is going to use cont
 sudo mkdir -p /etc/containerd
 sudo containerd config default | sudo tee /etc/containerd/config.toml
 
-## Edit /etc/containerd/config.toml and set SystemdCgroup = true
+# Make containerd use the systemd cgroup driver (required, as Ubuntu 26.04 uses cgroup v2).
+# This works for both containerd 1.x (config version 2) and containerd 2.x (config version 3).
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
 
-sudo vim /etc/containerd/config.toml 
+# Verify the setting
+grep -n 'SystemdCgroup' /etc/containerd/config.toml
+
 sudo systemctl restart containerd
+sudo systemctl enable containerd
 ```
 
 ### Step 2: Run the following commands for installing kubeadm and other components as ubuntu user:
 
 ```
+# Choose the Kubernetes minor version for this lab
+K8S_VERSION=v1.34
+
 sudo apt-get update
-# apt-transport-https may be a dummy package; if so, you can skip that package
 sudo apt-get install -y apt-transport-https ca-certificates curl gpg
 
-# If the directory `/etc/apt/keyrings` does not exist, it should be created before the curl command, read the note below.
-# sudo mkdir -p -m 755 /etc/apt/keyrings
-curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.32/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+# Create the keyring directory if it does not exist
+sudo mkdir -p -m 755 /etc/apt/keyrings
 
-#Add the appropriate Kubernetes apt repository. This overwrites any existing configuration in /etc/apt/sources.list.d/kubernetes.list
-echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.32/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
+curl -fsSL https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/Release.key | \
+  sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+# Add the Kubernetes apt repository. This overwrites any existing configuration
+# in /etc/apt/sources.list.d/kubernetes.list
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/ /" | \
+  sudo tee /etc/apt/sources.list.d/kubernetes.list
 
 # Update the apt package index, install kubelet, kubeadm and kubectl, and pin their version:
 sudo apt-get update
-sudo apt-get install -y kubeadm=1.32.7-1.1 kubelet=1.32.7-1.1 kubectl=1.32.7-1.1
+sudo apt-get install -y kubelet kubeadm kubectl
 sudo apt-mark hold kubelet kubeadm kubectl
 
 # Enable the kubelet service before running kubeadm:
 sudo systemctl enable --now kubelet
 ```
 
+> **Notes**
+> * The `pkgs.k8s.io` repository is distribution independent, so the same commands work on
+>   Ubuntu 26.04.
+> * Each Kubernetes minor version has its own repository path. When you move to a newer
+>   release, change `K8S_VERSION` **and** re-run the key/repo commands above.
+> * Check <https://kubernetes.io/releases/> for the currently supported minor versions.
+
 ## _Steps for Kubernetes Master_
 
 ### Step 1: Initialize kubeadm using the following command:
 
-`sudo kubeadm init --apiserver-advertise-address=<control-plane-ip> --pod-network-cidr=192.168.0.0/16 --ignore-preflight-errors=NumCPU --kubernetes-version 1.32.7`
+`sudo kubeadm init --apiserver-advertise-address=<control-plane-ip> --pod-network-cidr=192.168.0.0/16 --ignore-preflight-errors=NumCPU`
+
+_Omitting `--kubernetes-version` makes kubeadm use the version of the installed `kubeadm`
+binary, which keeps the control plane in sync with the packages you just installed._
 
 <img width="938" alt="image" src="https://github.com/vistasunil/CT_DevOps_live_Module9/assets/37858762/f0c83fbc-22f7-479a-89b7-38a580533d02">
 
@@ -92,9 +140,14 @@ sudo chown $(id -u):$(id -g) $HOME/.kube/config
 ### Step 4: Next, let's install the network plugin. Execute the following commands:
 
 ```
-kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.25.0/manifests/tigera-operator.yaml
-kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.25.0/manifests/custom-resources.yaml
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.30.0/manifests/tigera-operator.yaml
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.30.0/manifests/custom-resources.yaml
 ```
+
+> **Note:** always use a Calico release that lists your Kubernetes minor version as
+> supported - see the [Calico system requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements).
+> If you changed the pod CIDR in `kubeadm init`, edit `custom-resources.yaml` so its
+> `spec.calicoNetwork.ipPools[0].cidr` matches.
 
 ### Step 5: The previous command will take some time to take effect. After 4-5 mins, try the following command, if both the nodes are in the ready state, Installation is successful!
 
@@ -247,7 +300,7 @@ spec:
         - --kubelet-use-node-status-port
         - --metric-resolution=15s
         - --kubelet-insecure-tls
-        image: registry.k8s.io/metrics-server/metrics-server:v0.7.1
+        image: registry.k8s.io/metrics-server/metrics-server:v0.8.0
         imagePullPolicy: IfNotPresent
         livenessProbe:
           failureThreshold: 3
